@@ -74,6 +74,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/sedes/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/evento-entradas/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/health/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/dashboard-cassandra.html").permitAll()
 
                         // Documentación Swagger / OpenAPI
                         .requestMatchers(

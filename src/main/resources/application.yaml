@@ -16,3 +16,17 @@ server:
 springdoc:
   swagger-ui:
     path: /swagger-ui.html
+
+# Módulo de analítica en Cassandra (desactivado por defecto)
+ticketfast:
+  cassandra:
+    enabled: ${CASSANDRA_ENABLED:false}
+    keyspace: ${CASSANDRA_KEYSPACE:ticketfast}
+    # Astra DB: ruta al secure connect bundle (.zip) y token AstraCS:...
+    secure-bundle: ${CASSANDRA_BUNDLE:}
+    token: ${CASSANDRA_TOKEN:}
+    # Cassandra local (Docker): se usa cuando no hay secure-bundle
+    host: ${CASSANDRA_HOST:127.0.0.1}
+    port: ${CASSANDRA_PORT:9042}
+    datacenter: ${CASSANDRA_DC:datacenter1}
+    zona-horaria: America/Lima
