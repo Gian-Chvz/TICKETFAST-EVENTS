@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TicketFast · Dashboard de ventas (Cassandra)</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171e26; --line: #26313d; --text: #e6edf3; --muted: #8b98a5;
+    --ok: #3fb950; --bad: #f85149; --warn: #d29922; --info: #58a6ff; --accent: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 18px 28px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  header h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .barra { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-left: auto; }
+  input, select, button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 14px; }
+  button { cursor: pointer; background: #1f6feb; border-color: #1f6feb; font-weight: 600; }
+  button.sec { background: var(--panel); border-color: var(--line); }
+  main { padding: 24px 28px; max-width: 1400px; margin: 0 auto; }
+  .login { max-width: 360px; margin: 80px auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 28px; display: grid; gap: 12px; }
+  .login h2 { margin: 0 0 4px; font-size: 18px; }
+  .error { color: var(--bad); font-size: 13px; min-height: 16px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .kpi .t { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .kpi .v { font-size: 26px; font-weight: 700; margin-top: 6px; }
+  .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .grid.dos { grid-template-columns: 1fr 1fr; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+  .card h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+  .card .nota { color: var(--muted); font-size: 12px; margin: -8px 0 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  .tag { padding: 2px 7px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+  .estado { font-size: 12px; color: var(--muted); }
+  .oculto { display: none; }
+  @media (max-width: 900px) { .grid, .grid.dos { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>TicketFast · Ventas en tiempo real</h1>
+    <div class="sub">Bitácora y métricas almacenadas en Apache Cassandra</div>
+  </div>
+  <div class="barra oculto" id="controles">
+    <select id="evento"></select>
+    <input type="date" id="dia">
+    <label class="estado"><input type="checkbox" id="auto" checked> Actualizar cada 5 s</label>
+    <button class="sec" id="btnActualizar">Actualizar</button>
+    <span class="estado" id="estado"></span>
+  </div>
+</header>
+
+<main>
+  <form class="login" id="login">
+    <h2>Acceso de administrador</h2>
+    <input id="correo" type="email" placeholder="Correo" value="admin@ticketfast.com" required>
+    <input id="password" type="password" placeholder="Contraseña" required>
+    <button type="submit">Ingresar</button>
+    <div class="error" id="errorLogin"></div>
+  </form>
+
+  <section id="panel" class="oculto">
+    <div class="kpis">
+      <div class="kpi"><div class="t">Entradas vendidas</div><div class="v" id="k_vendidas">0</div></div>
+      <div class="kpi"><div class="t">Recaudado</div><div class="v" id="k_recaudado">0</div></div>
+      <div class="kpi"><div class="t">Ticket promedio</div><div class="v" id="k_promedio">0</div></div>
+      <div class="kpi"><div class="t">Reservas rechazadas (409)</div><div class="v" id="k_rechazadas" style="color:var(--bad)">0</div></div>
+      <div class="kpi"><div class="t">Tasa de rechazo</div><div class="v" id="k_tasaRechazo">0%</div></div>
+      <div class="kpi"><div class="t">Conversión reserva → entrada</div><div class="v" id="k_conversion">0%</div></div>
+      <div class="kpi"><div class="t">Pagos aprobados</div><div class="v" id="k_aprobacion">0%</div></div>
+      <div class="kpi"><div class="t">Reintentos idempotentes</div><div class="v" id="k_reintentos">0</div></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h3>Actividad por minuto</h3>
+        <p class="nota">Tabla metricas_por_minuto · partición (evento_id, dia)</p>
+        <canvas id="gMinuto" height="110"></canvas>
+      </div>
+      <div class="card">
+        <h3>Resultado de los pagos</h3>
+        <p class="nota">Contadores acumulados del evento</p>
+        <canvas id="gPagos" height="200"></canvas>
+      </div>
+    </div>
+
+    <div class="grid dos">
+      <div class="card">
+        <h3>Ventas y rechazos por zona</h3>
+        <p class="nota">Tabla metricas_por_evento · partición evento_id</p>
+        <canvas id="gZona" height="150"></canvas>
+      </div>
+      <div class="card">
+        <h3>Usuarios con más intentos rechazados (posibles bots)</h3>
+        <p class="nota">Calculado sobre la bitácora del día</p>
+        <table><thead><tr><th>Usuario</th><th>Rechazos</th></tr></thead><tbody id="tSospechosos"></tbody></table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Últimos hechos registrados</h3>
+      <p class="nota">Tabla eventos_compra_por_evento · ordenada por ocurrido_en DESC</p>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Hora</th><th>Tipo</th><th>Usuario</th><th>Zona</th><th>Asiento</th><th>Monto</th><th>Detalle</th></tr></thead>
+          <tbody id="tBitacora"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+  let token = null;
+  let temporizador = null;
+  const graficos = {};
+  const colores = { RESERVA_CREADA: '#58a6ff', RESERVA_RECHAZADA: '#f85149', RESERVA_LIBERADA: '#8b98a5',
+    ORDEN_CREADA: '#bc8cff', ORDEN_RECHAZADA: '#f85149', PAGO_APROBADO: '#3fb950', PAGO_RECHAZADO: '#d29922',
+    PAGO_FALLIDO: '#f85149', PAGO_REINTENTO: '#8b98a5', ENTRADA_EMITIDA: '#3fb950' };
+
+  const $ = id => document.getElementById(id);
+  const dinero = v => '$ ' + Number(v || 0).toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const hora = iso => iso ? new Date(iso).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+  const escapar = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  function hoyLima() {
+    return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Lima' });
+  }
+
+  async function api(url, opciones = {}) {
+    const r = await fetch(url, { ...opciones, headers: { 'Content-Type': 'application/json',
+      ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(opciones.headers || {}) } });
+    if (!r.ok) {
+      let msg = 'Error ' + r.status;
+      try { const j = await r.json(); msg = j.message || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    return r.json();
+  }
+
+  $('login').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    $('errorLogin').textContent = '';
+    try {
+      const r = await api('/api/auth/login', { method: 'POST',
+        body: JSON.stringify({ correo: $('correo').value, password: $('password').value }) });
+      if (r.rol !== 'ROLE_ADMIN') { $('errorLogin').textContent = 'Se requiere un usuario con ROLE_ADMIN.'; return; }
+      token = r.token;
+      await iniciarPanel();
+    } catch (e) { $('errorLogin').textContent = e.message; }
+  });
+
+  async function iniciarPanel() {
+    $('login').classList.add('oculto');
+    $('panel').classList.remove('oculto');
+    $('controles').classList.remove('oculto');
+    $('dia').value = hoyLima();
+    const eventos = await api('/api/eventos');
+    $('evento').innerHTML = eventos.map(e => `<option value="${escapar(e.id)}">${escapar(e.nombre)}</option>`).join('');
+    ['evento', 'dia'].forEach(id => $(id).addEventListener('change', cargar));
+    $('btnActualizar').addEventListener('click', cargar);
+    $('auto').addEventListener('change', programar);
+    await cargar();
+    programar();
+  }
+
+  function programar() {
+    clearInterval(temporizador);
+    if ($('auto').checked) temporizador = setInterval(cargar, 5000);
+  }
+
+  async function cargar() {
+    const eventoId = $('evento').value;
+    if (!eventoId) return;
+    try {
+      const d = await api(`/api/analitica/eventos/${encodeURIComponent(eventoId)}/dashboard?dia=${$('dia').value}`);
+      pintar(d);
+      $('estado').textContent = (d.cassandraDisponible ? 'Cassandra conectada' : 'Cassandra sin conexión') + ' · ' + new Date().toLocaleTimeString('es-PE');
+    } catch (e) {
+      $('estado').textContent = e.message;
+    }
+  }
+
+  function pintar(d) {
+    const t = d.totales, i = d.indicadores;
+    $('k_vendidas').textContent = t.entradas_emitidas;
+    $('k_recaudado').textContent = dinero(i.recaudado);
+    $('k_promedio').textContent = dinero(i.ticketPromedio);
+    $('k_rechazadas').textContent = t.reservas_rechazadas;
+    $('k_tasaRechazo').textContent = i.tasaRechazoReservas + '%';
+    $('k_conversion').textContent = i.tasaConversion + '%';
+    $('k_aprobacion').textContent = i.tasaAprobacionPagos + '%';
+    $('k_reintentos').textContent = t.pagos_reintentos;
+
+    grafico('gMinuto', 'line', d.porMinuto.map(p => hora(p.minuto).slice(0, 5)), [
+      { label: 'Reservas exitosas', data: d.porMinuto.map(p => p.reservas_ok), borderColor: '#58a6ff', backgroundColor: '#58a6ff', tension: .3 },
+      { label: 'Reservas rechazadas', data: d.porMinuto.map(p => p.reservas_rechazadas), borderColor: '#f85149', backgroundColor: '#f85149', tension: .3 },
+      { label: 'Entradas emitidas', data: d.porMinuto.map(p => p.entradas_emitidas), borderColor: '#3fb950', backgroundColor: '#3fb950', tension: .3 }
+    ]);
+
+    grafico('gZona', 'bar', d.porZona.map(z => z.zona), [
+      { label: 'Entradas emitidas', data: d.porZona.map(z => z.entradas_emitidas), backgroundColor: '#3fb950' },
+      { label: 'Reservas rechazadas', data: d.porZona.map(z => z.reservas_rechazadas), backgroundColor: '#f85149' }
+    ]);
+
+    grafico('gPagos', 'doughnut', ['Aprobados', 'Rechazados', 'Fallidos', 'Reintentos'], [
+      { data: [t.pagos_aprobados, t.pagos_rechazados, t.pagos_fallidos, t.pagos_reintentos],
+        backgroundColor: ['#3fb950', '#d29922', '#f85149', '#8b98a5'], borderWidth: 0 }
+    ]);
+
+    $('tSospechosos').innerHTML = d.usuariosConMasRechazos.length
+      ? d.usuariosConMasRechazos.map(u => `<tr><td>${escapar(u.usuarioId)}</td><td>${u.rechazos}</td></tr>`).join('')
+      : '<tr><td colspan="2" class="estado">Sin rechazos registrados hoy</td></tr>';
+
+    $('tBitacora').innerHTML = d.ultimosEventos.length
+      ? d.ultimosEventos.map(e => `<tr>
+          <td>${hora(e.ocurridoEn)}</td>
+          <td><span class="tag" style="background:${colores[e.tipo] || '#8b98a5'}22;color:${colores[e.tipo] || '#8b98a5'}">${escapar(e.tipo)}</span></td>
+          <td>${escapar(e.usuarioId)}</td><td>${escapar(e.zona)}</td><td>${escapar(e.asiento)}</td>
+          <td>${e.monto != null ? dinero(e.monto) : ''}</td><td>${escapar(e.detalle)}</td></tr>`).join('')
+      : '<tr><td colspan="7" class="estado">Aún no hay hechos registrados para este día</td></tr>';
+  }
+
+  function grafico(id, tipo, etiquetas, series) {
+    if (graficos[id]) {
+      graficos[id].data.labels = etiquetas;
+      graficos[id].data.datasets = series;
+      graficos[id].update('none');
+      return;
+    }
+    const ejes = tipo === 'doughnut' ? {} : {
+      x: { ticks: { color: '#8b98a5' }, grid: { color: '#26313d' } },
+      y: { beginAtZero: true, ticks: { color: '#8b98a5', precision: 0 }, grid: { color: '#26313d' } }
+    };
+    graficos[id] = new Chart($(id), { type: tipo, data: { labels: etiquetas, datasets: series },
+      options: { responsive: true, animation: false, scales: ejes,
+        plugins: { legend: { labels: { color: '#e6edf3' } } } } });
+  }
+</script>
+</body>
+</html>
