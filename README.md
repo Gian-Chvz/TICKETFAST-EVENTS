@@ -1,6 +1,6 @@
 # TicketFast API
 
-Backend de alto rendimiento para la gestión de eventos, sedes, reservas temporales de asientos de alta concurrencia y venta de entradas. Implementa una **arquitectura híbrida NoSQL** combinando la persistencia de documentos en **MongoDB** con la velocidad y bloqueos atómicos en memoria de **Redis**.
+Backend de alto rendimiento para la gestión de eventos, sedes, reservas temporales de asientos de alta concurrencia y venta de entradas. Implementa una **arquitectura híbrida NoSQL** combinando la persistencia de documentos en **MongoDB**, la velocidad y bloqueos atómicos en memoria de **Redis** y, de forma opcional, la bitácora y métricas de venta en tiempo real de **Apache Cassandra**.
 
 ---
 
@@ -11,6 +11,7 @@ Backend de alto rendimiento para la gestión de eventos, sedes, reservas tempora
 3. [Modelo de Datos NoSQL](#-modelo-de-datos-nosql)
    - [Persistencia en MongoDB](#persistencia-en-mongodb)
    - [Bloqueos y Concurrencia en Redis](#bloqueos-y-concurrencia-en-redis)
+   - [Bitácora y Métricas en Apache Cassandra](#bitácora-y-métricas-en-apache-cassandra)
 4. [Seguridad y Control de Acceso (RBAC + JWT)](#-seguridad-y-control-de-acceso-rbac--jwt)
 5. [Requisitos Previos y Variables de Entorno](#-requisitos-previos-y-variables-de-entorno)
 6. [Instalación, Compilación y Ejecución](#-instalación-compilación-y-ejecución)
@@ -18,8 +19,9 @@ Backend de alto rendimiento para la gestión de eventos, sedes, reservas tempora
 8. [Documentación Interactiva (Swagger UI)](#-documentación-interactiva-swagger-ui)
 9. [Catálogo de Endpoints REST](#-catálogo-de-endpoints-rest)
 10. [Flujo Completo de Compra (Paso a Paso)](#-flujo-completo-de-compra-paso-a-paso)
-11. [Estructura del Proyecto](#-estructura-del-proyecto)
-12. [Manejo de Errores](#-manejo-de-errores)
+11. [Analítica en Tiempo Real con Cassandra (Opcional)](#analítica-en-tiempo-real-con-cassandra-opcional)
+12. [Estructura del Proyecto](#-estructura-del-proyecto)
+13. [Manejo de Errores](#-manejo-de-errores)
 
 ---
 
@@ -33,6 +35,7 @@ Backend de alto rendimiento para la gestión de eventos, sedes, reservas tempora
 - **Liberación segura de reservas:** Uso de scripts atómicos en Lua que validan el token criptográfico del propietario antes de liberar o reasignar un asiento.
 - **Órdenes de compra e idempotencia:** Procesamiento controlado de pagos simulados (aprobaciones/rechazos) y prevención de cobros duplicados.
 - **Emisión permanente de tickets:** Generación de identificadores de ticket únicos tras la aprobación del pago.
+- **Bitácora y analítica en tiempo real (opcional):** Registro en Apache Cassandra de cada paso del flujo de compra, incluidos los intentos rechazados, con contadores por minuto y por zona y un dashboard para el administrador.
 
 ---
 
@@ -43,9 +46,11 @@ Backend de alto rendimiento para la gestión de eventos, sedes, reservas tempora
 - **Bases de Datos NoSQL:**
   - **MongoDB:** Base de datos principal de documentos (`ticketfast_db`).
   - **Redis:** Almacén en memoria de clave-valor para bloqueos distribuidos y TTL.
+  - **Apache Cassandra (opcional):** Base de columnas anchas para la bitácora del flujo de compra y las métricas de venta (keyspace `ticketfast`, probado con Astra DB).
 - **Seguridad:** Spring Security 6 + JSON Web Tokens (JJWT) con firmado HMAC-SHA256.
 - **Documentación de API:** Springdoc OpenAPI v2 / Swagger UI 3.
 - **Herramientas de Productividad:** Lombok, Jakarta Bean Validation.
+- **Analítica:** Apache Cassandra Java Driver 4.19, Spring AOP (AspectJ) y Chart.js para el dashboard.
 - **Gestor de Construcción:** Maven Wrapper (`mvnw` / `mvnw.cmd`).
 
 ---
@@ -109,6 +114,24 @@ El modelo de MongoDB aprovecha la flexibilidad del esquema y los documentos embe
 
 ---
 
+### Bitácora y Métricas en Apache Cassandra
+
+Cassandra registra **qué pasa** durante la venta sin intervenir en ella: Redis sigue bloqueando asientos y MongoDB sigue guardando órdenes, pagos y entradas. El modelo está diseñado a partir de las consultas del dashboard (cada consulta lee una sola partición):
+
+| Tabla | Clave de partición | Clave de agrupamiento | Consulta que resuelve |
+| :--- | :--- | :--- | :--- |
+| `eventos_compra_por_evento` | `(evento_id, dia)` | `ocurrido_en` (timeuuid, DESC) | Últimos hechos de un evento en un día |
+| `eventos_compra_por_usuario` | `usuario_id` | `ocurrido_en` (timeuuid, DESC) | Historial de intentos y compras de un usuario |
+| `metricas_por_minuto` | `(evento_id, dia)` | `minuto`, `zona` | Serie minuto a minuto de reservas, rechazos y ventas |
+| `metricas_por_evento` | `evento_id` | `zona` | Totales del evento por zona (ventas, rechazos, recaudado) |
+
+- **Tipos de hecho registrados:** `RESERVA_CREADA`, `RESERVA_RECHAZADA`, `RESERVA_LIBERADA`, `ORDEN_CREADA`, `ORDEN_RECHAZADA`, `PAGO_APROBADO`, `PAGO_RECHAZADO`, `PAGO_FALLIDO`, `PAGO_REINTENTO` y `ENTRADA_EMITIDA`.
+- **Contadores:** las tablas de métricas usan columnas `counter`; el monto recaudado se acumula en céntimos (`recaudado_centimos`).
+- **Idempotencia:** un pago repetido con la misma referencia se registra como `PAGO_REINTENTO` y no suma ventas.
+- **Creación automática:** las cuatro tablas se crean al iniciar la API si no existen.
+
+---
+
 ## Seguridad y Control de Acceso (RBAC + JWT)
 
 El sistema utiliza una arquitectura de seguridad **Stateless** basada en Spring Security y tokens JWT:
@@ -123,7 +146,7 @@ El sistema utiliza una arquitectura de seguridad **Stateless** basada en Spring 
 | :--- | :--- | :--- | :--- |
 | **Autenticación** | `POST` | `/api/auth/registro`, `/api/auth/login`, `/api/auth/logout` | **Público** |
 | **Perfil Usuario** | `GET` | `/api/auth/me` | Autenticado |
-| **Salud Conexiones** | `GET` | `/api/health/conexiones` | **Público** |
+| **Salud Conexiones** | `GET` | `/api/health/conexiones`, `/api/health/cassandra` | **Público** |
 | **Catálogo Eventos** | `GET` | `/api/eventos`, `/api/eventos/{id}` | **Público** |
 | **Gestión Eventos** | `POST`, `PUT`, `DELETE` | `/api/eventos/**` | `ROLE_ADMIN` |
 | **Consulta Sedes** | `GET` | `/api/sedes`, `/api/sedes/{id}` | **Público** |
@@ -135,6 +158,8 @@ El sistema utiliza una arquitectura de seguridad **Stateless** basada en Spring 
 | **Pagos** | `POST`, `GET` | `/api/pagos/**` | Autenticado |
 | **Entradas** | `GET` | `/api/entradas/**` | Autenticado |
 | **Admin Usuarios** | `GET` | `/api/usuarios/**` | `ROLE_ADMIN` |
+| **Analítica (Cassandra)** | `GET` | `/api/analitica/**` | `ROLE_ADMIN` |
+| **Dashboard (página)** | `GET` | `/dashboard-cassandra.html` | **Público** (los datos exigen login de `ROLE_ADMIN`) |
 
 ---
 
@@ -144,6 +169,7 @@ El sistema utiliza una arquitectura de seguridad **Stateless** basada en Spring 
 - **Java Development Kit (JDK):** Versión 21 o superior.
 - **MongoDB:** Instancia activa (local en puerto `27017` o remota en MongoDB Atlas).
 - **Redis:** Instancia activa (local en puerto `6379` o remota en Redis Cloud / Upstash).
+- **Apache Cassandra (opcional):** Base en Astra DB (nube) o instancia local en el puerto `9042`. Solo es necesaria para la bitácora y el dashboard.
 
 ### Variables de Entorno (`application.yaml`):
 
@@ -152,6 +178,13 @@ El sistema utiliza una arquitectura de seguridad **Stateless** basada en Spring 
 | `MONGODB_URI` | Cadena de conexión a MongoDB | `mongodb://localhost:27017/ticketfast_db` |
 | `REDIS_URL` | URL de conexión a Redis | `redis://localhost:6379` |
 | `SERVER_PORT` | (Opcional) Puerto del servidor web | `8080` (por defecto) |
+| `CASSANDRA_ENABLED` | (Opcional) Activa el módulo de Cassandra | `false` (por defecto) / `true` |
+| `CASSANDRA_BUNDLE` | (Astra DB) Ruta al Secure Connect Bundle `.zip` | `C:\cassandra\secure-connect-ticketfast.zip` |
+| `CASSANDRA_TOKEN` | (Astra DB) Token de aplicación | `AstraCS:...` |
+| `CASSANDRA_KEYSPACE` | (Opcional) Keyspace a utilizar | `ticketfast` (por defecto) |
+| `CASSANDRA_HOST` / `CASSANDRA_PORT` / `CASSANDRA_DC` | (Local) Conexión sin Astra, cuando no hay bundle | `127.0.0.1` / `9042` / `datacenter1` |
+
+> **Importante:** nunca subas al repositorio los valores reales de `MONGODB_URI`, `REDIS_URL` o `CASSANDRA_TOKEN`, ni el archivo del bundle. Configúralos solo como variables de entorno.
 
 ---
 
@@ -176,6 +209,14 @@ $env:REDIS_URL="redis://localhost:6379"
 export MONGODB_URI="mongodb://localhost:27017/ticketfast_db"
 export REDIS_URL="redis://localhost:6379"
 ```
+
+**(Opcional) Activar Cassandra con Astra DB — Windows (PowerShell):**
+```powershell
+$env:CASSANDRA_ENABLED="true"
+$env:CASSANDRA_BUNDLE="C:\cassandra\secure-connect-ticketfast.zip"
+$env:CASSANDRA_TOKEN="AstraCS:..."
+```
+Si `CASSANDRA_ENABLED` no se define, la API funciona exactamente igual, solo con MongoDB y Redis.
 
 ### 3. Ejecutar la suite de pruebas unitarias y de integración
 ```bash
@@ -245,6 +286,7 @@ La API cuenta con documentación interactiva completa generada con OpenAPI:
 
 ### 2. Monitoreo y Diagnóstico (`/api/health`)
 - `GET /api/health/conexiones` - Diagnóstico en tiempo real del estado de MongoDB y Redis.
+- `GET /api/health/cassandra` - Estado de Cassandra: `conectado`, `error de conexión` o `deshabilitado`.
 
 ### 3. Sedes (`/api/sedes`)
 - `GET /api/sedes` - Listar todas las sedes con sus zonas y asientos.
@@ -293,6 +335,12 @@ La API cuenta con documentación interactiva completa generada con OpenAPI:
 - `GET /api/usuarios` - Listar todos los usuarios registrados `[ROLE_ADMIN]`.
 - `GET /api/usuarios/{id}` - Consultar usuario por ID `[ROLE_ADMIN]`.
 
+### 11. Analítica en Tiempo Real (`/api/analitica`) — requiere Cassandra activo
+- `GET /api/analitica/eventos/{eventoId}/dashboard?dia=AAAA-MM-DD` - Resumen completo para el dashboard (totales, indicadores, series por minuto y por zona, usuarios con más rechazos y últimos hechos) `[ROLE_ADMIN]`.
+- `GET /api/analitica/eventos/{eventoId}/bitacora?dia=AAAA-MM-DD&limite=100` - Bitácora de un evento en un día `[ROLE_ADMIN]`.
+- `GET /api/analitica/eventos/{eventoId}/metricas?dia=AAAA-MM-DD` - Métricas minuto a minuto `[ROLE_ADMIN]`.
+- `GET /api/analitica/usuarios/{usuarioId}/bitacora?limite=100` - Historial de intentos y compras de un usuario `[ROLE_ADMIN]`.
+
 ---
 
 ## Flujo Completo de Compra (Paso a Paso)
@@ -319,6 +367,36 @@ A continuación se describe la secuencia transaccional completa para adquirir un
 
 ---
 
+## Analítica en Tiempo Real con Cassandra (Opcional)
+
+### ¿Cómo funciona?
+```
+[Servicios de reservas, órdenes y pagos] ──(sin cambios)──► Redis / MongoDB
+            │
+            ▼  AuditoriaCompraAspect (AOP) publica un EventoCompra
+            ▼  AuditoriaCompraListener (@Async) lo escribe en segundo plano
+     [Apache Cassandra] ──► /api/analitica/** ──► /dashboard-cassandra.html
+```
+- El aspecto **observa** los servicios existentes sin modificarlos, tanto si la operación tiene éxito como si falla (por ejemplo, un `409` por asiento ocupado).
+- La escritura es **asíncrona**: si Cassandra no está disponible, la venta continúa normalmente y solo se omite el registro (se muestra un aviso en el log y se reintenta la conexión cada minuto).
+
+### Configuración con Astra DB (plan gratuito)
+1. Crear una cuenta en [astra.datastax.com](https://astra.datastax.com) y una base **Serverless (non-vector)** con keyspace `ticketfast`.
+2. Generar un **Application Token** con rol *Database Administrator* (empieza con `AstraCS:`).
+3. Descargar el **Secure Connect Bundle** (`.zip`) y guardarlo fuera del proyecto, sin descomprimirlo.
+4. Definir `CASSANDRA_ENABLED`, `CASSANDRA_BUNDLE` y `CASSANDRA_TOKEN` (ver [Variables de Entorno](#variables-de-entorno-applicationyaml)) e iniciar la API.
+5. Verificar en `http://localhost:8080/api/health/cassandra` que responda `{"cassandra":"conectado"}`.
+
+> En el plan gratuito, Astra hiberna las bases inactivas. Si la base aparece como *Hibernated*, reactívala desde el portal (**Resume**) y reinicia la API.
+
+### Dashboard de ventas
+- **URL:** `http://localhost:8080/dashboard-cassandra.html`
+- **Acceso:** iniciar sesión con un usuario `ROLE_ADMIN` (por ejemplo, `admin@ticketfast.com`), elegir el evento y la fecha. Se actualiza cada 5 segundos.
+- **Indicadores:** entradas vendidas, recaudado, ticket promedio, reservas rechazadas (409), tasa de rechazo, conversión reserva → entrada, aprobación de pagos y reintentos idempotentes.
+- **Gráficos y tablas:** actividad por minuto, ventas y rechazos por zona, resultado de los pagos, usuarios con más intentos rechazados (posibles bots) y últimos hechos registrados.
+
+---
+
 ## Estructura del Proyecto
 
 ```
@@ -329,6 +407,7 @@ ticketfast-api/
 └── src/
     ├── main/
     │   ├── java/com/ticketfastevents/api/
+    │   │   ├── cassandra/                # Módulo opcional: aspecto de auditoría, listener asíncrono, gateway CQL y analítica
     │   │   ├── config/                   # Configuración OpenAPI y DataInitializer
     │   │   ├── controller/               # Controladores REST
     │   │   ├── dto/                      # Records y DTOs de petición y respuesta con validaciones
@@ -339,7 +418,9 @@ ticketfast-api/
     │   │   ├── service/                  # Lógica de negocio y operaciones atómicas en Redis
     │   │   └── TicketfastApiApplication.java
     │   └── resources/
-    │       └── application.yaml          # Configuración de entorno y puertos
+    │       ├── application.yaml          # Configuración de entorno y puertos
+    │       └── static/
+    │           └── dashboard-cassandra.html  # Dashboard de ventas en tiempo real
     └── test/
         ├── java/com/ticketfastevents/api/
         │   ├── controller/               # Pruebas unitarias de controladores WebMvc
